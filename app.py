@@ -1,11 +1,50 @@
+import json
 import os
+import re
 import sqlite3
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from flask import Flask, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feedback.db")
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz.db")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest").strip()
+
+QUESTIONS = [
+    {
+        "id": 1,
+        "title": "NPS (Net Promoter Score) metodu",
+        "prompt": "NPS metodu nəyi ölçür və 0–10 şkalasında kimlər 'Təbliğatçı' (Promoter) hesab olunur?",
+        "placeholder": "Məs: Müştəri loyallığını ölçür, 9–10 bal verənlər...",
+    },
+    {
+        "id": 2,
+        "title": '"5 Niyə" metodu',
+        "prompt": "Müştəri sifarişin gecikməsindən narazıdırsa, '5 Niyə' metodu problemi necə həll etməyə kömək edir? Qısa yazın.",
+        "placeholder": "Məs: Ardıcıl 'Niyə?' soruşaraq problemin kök səbəbini tapırıq...",
+    },
+    {
+        "id": 3,
+        "title": "Kano modeli",
+        "prompt": "Kano modelinə görə 'Əsas tələblər' (Must-be) ilə 'Cəlbedici xüsusiyyətlər' (Wow!) arasındakı fərq nədir?",
+        "placeholder": "Məs: Əsas tələb olmasa narazılıq yaradır, cəlbedici isə gözlənilməz sürprizdir...",
+    },
+    {
+        "id": 4,
+        "title": "SERVQUAL və CES metodları",
+        "prompt": "SERVQUAL və CES metodları xidmət keyfiyyətini ölçərkən əsasən nəyə diqqət edir?",
+        "placeholder": "Məs: SERVQUAL gözlənti ilə faktiki xidmət fərqini, CES isə müştərinin səyini ölçür...",
+    },
+    {
+        "id": 5,
+        "title": "ADNSU Tələbə Məmnuniyyəti",
+        "prompt": "Öz universitetimiz ADNSU-da tələbə məmnuniyyətini artırmaq üçün hansı konkret keyfiyyət addımını təklif edərdiniz?",
+        "placeholder": "Məs: Elektron portalda sürətli rəy sistemi, dərs cədvəli bildirişləri...",
+    },
+]
 
 
 def get_db():
@@ -18,28 +57,32 @@ def init_db():
     with get_db() as conn:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS feedback (
+            CREATE TABLE IF NOT EXISTS quiz_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                status TEXT NOT NULL DEFAULT 'open',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS participants (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                nps INTEGER NOT NULL,
-                csat INTEGER NOT NULL,
-                ces INTEGER NOT NULL,
-                comment TEXT,
+                full_name TEXT NOT NULL,
+                answers_json TEXT,
+                submitted INTEGER NOT NULL DEFAULT 0,
+                ai_score INTEGER DEFAULT 0,
+                q_scores_json TEXT,
+                ai_feedback TEXT,
                 created_at TEXT NOT NULL
             )
             """
         )
-        count = conn.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
-        if count == 0:
-            seed_rows = [
-                ("Aysel M. (685.23)", 10, 5, 5, "Real həyat nümunələri mövzunu çox aydın etdi!", "2026-12-09T08:00:00Z"),
-                ("Kamran Ə. (685.23)", 9, 5, 4, "5 Niyə və Kano modeli izahı əla idi.", "2026-12-09T08:05:00Z"),
-                ("Nigar H. (ADNSU)", 8, 4, 5, "Sayt üzərindən canlı səsvermə çox maraqlıdır.", "2026-12-09T08:10:00Z"),
-                ("Elvin Q. (685.23)", 10, 5, 5, "Sadə, rəngli və yaddaqalan təqdimatdır.", "2026-12-09T08:15:00Z"),
-            ]
-            conn.executemany(
-                "INSERT INTO feedback (name, nps, csat, ces, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                seed_rows,
+        row = conn.execute("SELECT id FROM quiz_meta WHERE id = 1").fetchone()
+        if not row:
+            conn.execute(
+                "INSERT INTO quiz_meta (id, status, updated_at) VALUES (1, 'open', ?)",
+                (datetime.now(timezone.utc).isoformat(),),
             )
         conn.commit()
 
@@ -47,87 +90,624 @@ def init_db():
 init_db()
 
 
-def compute_metrics(rows):
-    total = len(rows)
-    if total == 0:
-        return {
-            "total": 0,
-            "nps": 0,
-            "promoters_pct": 0,
-            "passives_pct": 0,
-            "detractors_pct": 0,
-            "csat_pct": 0,
-            "ces_avg": 0,
+def get_quiz_status(conn):
+    row = conn.execute("SELECT status FROM quiz_meta WHERE id = 1").fetchone()
+    return row["status"] if row else "open"
+
+
+def fallback_score(answers):
+    keywords = [
+        ["loyal", "tövsiyə", "tovsiye", "9", "10", "promoter", "təbliğ", "teblig"],
+        ["kök", "kok", "səbəb", "sebeb", "niyə", "niye", "əsas", "esas", "ardıcıl"],
+        ["əsas", "esas", "sürpriz", "surpriz", "gözlə", "gozle", "wow", "narazı", "sevindir"],
+        ["fərq", "ferq", "gözlənti", "gozlenti", "səy", "sey", "çətin", "cetin", "rater", "asan"],
+        ["portal", "sorğu", "sorgu", "tələbə", "telebe", "cədvəl", "cedvel", "xidmət", "adnsu", "keyfiyyət"],
+    ]
+    q_scores = []
+    for i, ans in enumerate(answers):
+        txt = (ans or "").lower().strip()
+        if len(txt) < 3:
+            q_scores.append(0)
+            continue
+        hits = sum(1 for kw in keywords[i] if kw in txt)
+        base = min(12, len(txt) // 5)
+        q_scores.append(min(20, max(6, base + hits * 3)))
+    total = sum(q_scores)
+    return total, q_scores, "Avtomatik qiymətləndirmə (açar söz və dolğunluq əsasında)."
+
+
+def evaluate_with_gemini(participants_rows):
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY təyin edilməyib")
+
+    payload_items = []
+    for r in participants_rows:
+        ans = json.loads(r["answers_json"] or "[]")
+        payload_items.append({"id": r["id"], "full_name": r["full_name"], "answers": ans})
+
+    prompt = (
+        "Sən ADNSU-da 'Keyfiyyətin təminatı və nəzarət' fənninin münsifi və süni intellekt qiymətləndiricisisən.\n"
+        "Aşağıdakı 5 açıq suala verilmiş tələbə cavablarını qiymətləndir:\n"
+        "Suallar:\n"
+        + "\n".join(f"{q['id']}. {q['prompt']}" for q in QUESTIONS)
+        + "\n\nQaydalar:\n"
+        "- Hər sualı 0-dan 20-yə qədər qiymətləndir (cəmi 0–100 bal).\n"
+        "- Düzgünlük, mövzu ilə əlaqəlilik, aydınlıq və real nümunə göstərməyə görə ədalətli fərqləndirici bal ver.\n"
+        "- Boş və ya mənasız cavaba 0–3 bal ver.\n"
+        "- Hər iştirakçı üçün Azərbaycan dilində 1 qısa, səmimi rəy yaz (maksimum 120 simvol).\n"
+        "- YALNIZ aşağıdakı JSON formatında cavab qaytar, başqa heç nə yazma:\n"
+        '{"results":[{"id":1,"q_scores":[18,16,19,15,17],"total":85,"feedback":"Qısa rəy"}]}\n\n'
+        "İştirakçılar:\n"
+        + json.dumps(payload_items, ensure_ascii=False)
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
         }
-    promoters = sum(1 for r in rows if r["nps"] >= 9)
-    passives = sum(1 for r in rows if 7 <= r["nps"] <= 8)
-    detractors = sum(1 for r in rows if r["nps"] <= 6)
-    nps = round(((promoters - detractors) / total) * 100)
-    satisfied = sum(1 for r in rows if r["csat"] >= 4)
-    csat_pct = round((satisfied / total) * 100)
-    ces_avg = round(sum(r["ces"] for r in rows) / total, 1)
-    return {
-        "total": total,
-        "nps": nps,
-        "promoters_pct": round((promoters / total) * 100),
-        "passives_pct": round((passives / total) * 100),
-        "detractors_pct": round((detractors / total) * 100),
-        "csat_pct": csat_pct,
-        "ces_avg": ces_avg,
-    }
+    ).encode("utf-8")
 
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=35) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
 
-@app.route("/")
-def index():
-    return render_template_string(HTML_PAGE)
+    raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+    if not match:
+        raise ValueError("Gemini JSON qaytarmadı")
+    parsed = json.loads(match.group(0))
+    return {item["id"]: item for item in parsed.get("results", [])}
 
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "service": "keyfiyyetlab-adnsu", "timestamp": datetime.now(timezone.utc).isoformat()})
+    return jsonify({"status": "ok", "service": "keyfiyyetlab-ai-quiz", "timestamp": datetime.now(timezone.utc).isoformat()})
 
 
-@app.route("/api/feedback", methods=["GET"])
-def get_feedback():
-    with get_db() as conn:
-        rows = conn.execute("SELECT * FROM feedback ORDER BY id DESC").fetchall()
-    items = [dict(r) for r in rows]
-    metrics = compute_metrics(items)
-    return jsonify({"metrics": metrics, "items": items[:15]})
+@app.route("/")
+def student_page():
+    return render_template_string(STUDENT_HTML, questions_json=json.dumps(QUESTIONS, ensure_ascii=False))
 
 
-@app.route("/api/feedback", methods=["POST"])
-def post_feedback():
+@app.route("/admin")
+def admin_page():
+    return render_template_string(ADMIN_HTML, questions_json=json.dumps(QUESTIONS, ensure_ascii=False))
+
+
+@app.route("/api/join", methods=["POST"])
+def api_join():
     data = request.get_json(silent=True) or {}
-    name = (data.get("name") or "Anonim Tələbə").strip()[:40] or "Anonim Tələbə"
-    comment = (data.get("comment") or "").strip()[:240]
-    try:
-        nps = int(data.get("nps", 10))
-        csat = int(data.get("csat", 5))
-        ces = int(data.get("ces", 5))
-    except (TypeError, ValueError):
-        return jsonify({"error": "Yanlış rəqəm formatı"}), 400
-
-    nps = max(0, min(10, nps))
-    csat = max(1, min(5, csat))
-    ces = max(1, min(5, ces))
-    now = datetime.now(timezone.utc).isoformat()
+    full_name = (data.get("full_name") or "").strip()[:60]
+    if len(full_name) < 3:
+        return jsonify({"error": "Zəhmət olmasa ad və soyadınızı tam daxil edin."}), 400
 
     with get_db() as conn:
-        conn.execute(
-            "INSERT INTO feedback (name, nps, csat, ces, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (name, nps, csat, ces, comment, now),
+        if get_quiz_status(conn) != "open":
+            return jsonify({"error": "Yarışma artıq bitib. Admin yeni yarışma başlatmalıdır."}), 400
+        now = datetime.now(timezone.utc).isoformat()
+        cur = conn.execute(
+            "INSERT INTO participants (full_name, submitted, created_at) VALUES (?, 0, ?)",
+            (full_name, now),
         )
         conn.commit()
-        rows = conn.execute("SELECT * FROM feedback ORDER BY id DESC").fetchall()
+        pid = cur.lastrowid
+    return jsonify({"ok": True, "participant_id": pid, "full_name": full_name}), 201
 
-    items = [dict(r) for r in rows]
-    return jsonify({"ok": True, "metrics": compute_metrics(items), "items": items[:15]}), 201
+
+@app.route("/api/submit", methods=["POST"])
+def api_submit():
+    data = request.get_json(silent=True) or {}
+    pid = data.get("participant_id")
+    answers = data.get("answers") or []
+    if not pid or not isinstance(answers, list) or len(answers) != len(QUESTIONS):
+        return jsonify({"error": "Bütün 5 suala cavab daxil edilməlidir."}), 400
+
+    cleaned = [str(a or "").strip()[:600] for a in answers]
+    if any(len(a) < 2 for a in cleaned):
+        return jsonify({"error": "Zəhmət olmasa bütün suallara qısa da olsa cavab yazın."}), 400
+
+    with get_db() as conn:
+        row = conn.execute("SELECT id FROM participants WHERE id = ?", (pid,)).fetchone()
+        if not row:
+            return jsonify({"error": "İştirakçı tapılmadı. Yenidən ad-soyad daxil edin."}), 404
+        conn.execute(
+            "UPDATE participants SET answers_json = ?, submitted = 1 WHERE id = ?",
+            (json.dumps(cleaned, ensure_ascii=False), pid),
+        )
+        conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/state", methods=["GET"])
+def api_state():
+    with get_db() as conn:
+        status = get_quiz_status(conn)
+        rows = conn.execute(
+            "SELECT id, full_name, submitted, ai_score, q_scores_json, ai_feedback, created_at FROM participants ORDER BY ai_score DESC, id ASC"
+        ).fetchall()
+
+    participants = []
+    for r in rows:
+        participants.append(
+            {
+                "id": r["id"],
+                "full_name": r["full_name"],
+                "submitted": bool(r["submitted"]),
+                "ai_score": r["ai_score"] or 0,
+                "q_scores": json.loads(r["q_scores_json"]) if r["q_scores_json"] else [],
+                "ai_feedback": r["ai_feedback"] or "",
+            }
+        )
+
+    total_joined = len(participants)
+    total_submitted = sum(1 for p in participants if p["submitted"])
+    leaderboard = [p for p in participants if p["submitted"]] if status == "finished" else []
+    leaderboard.sort(key=lambda x: (-x["ai_score"], x["id"]))
+
+    return jsonify(
+        {
+            "status": status,
+            "total_joined": total_joined,
+            "total_submitted": total_submitted,
+            "participants": participants,
+            "leaderboard": leaderboard,
+            "ai_enabled": bool(GEMINI_API_KEY),
+        }
+    )
+
+
+@app.route("/api/finish", methods=["POST"])
+def api_finish():
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM participants WHERE submitted = 1").fetchall()
+        if not rows:
+            return jsonify({"error": "Hələ heç kim cavab göndərməyib!"}), 400
+
+        ai_used = False
+        ai_results = {}
+        try:
+            ai_results = evaluate_with_gemini(rows)
+            ai_used = True
+        except Exception:
+            ai_results = {}
+
+        for r in rows:
+            res = ai_results.get(r["id"])
+            if res:
+                q_scores = res.get("q_scores", [0] * 5)
+                total = int(res.get("total", sum(q_scores)))
+                feedback = str(res.get("feedback", "AI tərəfindən qiymətləndirildi."))
+            else:
+                ans = json.loads(r["answers_json"] or "[]")
+                total, q_scores, feedback = fallback_score(ans)
+
+            conn.execute(
+                "UPDATE participants SET ai_score = ?, q_scores_json = ?, ai_feedback = ? WHERE id = ?",
+                (max(0, min(100, total)), json.dumps(q_scores), feedback, r["id"]),
+            )
+
+        conn.execute(
+            "UPDATE quiz_meta SET status = 'finished', updated_at = ? WHERE id = 1",
+            (datetime.now(timezone.utc).isoformat(),),
+        )
+        conn.commit()
+
+    return jsonify({"ok": True, "ai_used": ai_used})
+
+
+@app.route("/api/reset", methods=["POST"])
+def api_reset():
+    with get_db() as conn:
+        conn.execute("DELETE FROM participants")
+        conn.execute(
+            "UPDATE quiz_meta SET status = 'open', updated_at = ? WHERE id = 1",
+            (datetime.now(timezone.utc).isoformat(),),
+        )
+        conn.commit()
+    return jsonify({"ok": True})
+
+
+COMMON_CSS = """
+:root {
+  --navy: #0F293A;
+  --navy-2: #16384F;
+  --cyan: #0284C7;
+  --cyan-bright: #22D3EE;
+  --bg: #0B1F2E;
+  --card: #122E42;
+  --border: rgba(34, 211, 238, 0.25);
+  --white: #FFFFFF;
+  --muted: #94A3B8;
+  --green: #10B981;
+  --amber: #F59E0B;
+  --red: #EF4444;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
+  background: radial-gradient(circle at top right, #16384F, #0B1F2E 65%);
+  color: var(--white);
+  min-height: 100vh;
+  line-height: 1.5;
+}
+h1, h2, h3 { font-family: 'Space Grotesk', sans-serif; }
+.wrap { max-width: 820px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+.wrap-wide { max-width: 1180px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+.badge {
+  display: inline-block;
+  padding: 0.3rem 0.75rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  background: rgba(34, 211, 238, 0.15);
+  color: var(--cyan-bright);
+  border: 1px solid rgba(34, 211, 238, 0.35);
+}
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 1.5rem;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+.btn {
+  border: none;
+  border-radius: 12px;
+  padding: 0.85rem 1.35rem;
+  font-weight: 700;
+  font-size: 0.98rem;
+  cursor: pointer;
+  transition: transform 0.15s, opacity 0.15s;
+}
+.btn:hover { transform: translateY(-1px); }
+.btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.btn-cyan { background: linear-gradient(135deg, #0284C7, #22D3EE); color: #061824; }
+.btn-green { background: linear-gradient(135deg, #059669, #10B981); color: #FFFFFF; }
+.btn-outline { background: transparent; color: #CBD5E1; border: 1px solid rgba(255,255,255,0.25); }
+input, textarea {
+  width: 100%;
+  background: #0B1F2E;
+  color: var(--white);
+  border: 1.5px solid rgba(148, 163, 184, 0.3);
+  border-radius: 12px;
+  padding: 0.75rem 0.95rem;
+  font-family: inherit;
+  font-size: 0.96rem;
+}
+input:focus, textarea:focus { outline: none; border-color: var(--cyan-bright); }
+.hidden { display: none !important; }
+"""
+
+STUDENT_HTML = """<!DOCTYPE html>
+<html lang="az">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KeyfiyyətLab AI — Canlı Sual-Cavab Yarışması</title>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700&family=Space+Grotesk:wght@700&display=swap" rel="stylesheet" />
+  <style>""" + COMMON_CSS + """
+    .header { text-align: center; margin-bottom: 1.5rem; }
+    .header h1 { font-size: clamp(1.45rem, 4vw, 2.1rem); margin-top: 0.6rem; }
+    .header p { color: #CBD5E1; font-size: 0.92rem; margin-top: 0.3rem; }
+    .q-card { background: #0E2434; border: 1px solid rgba(34,211,238,0.2); border-radius: 14px; padding: 1.1rem; margin-bottom: 1rem; }
+    .q-num { color: var(--cyan-bright); font-size: 0.8rem; font-weight: 700; text-transform: uppercase; }
+    .q-title { font-size: 1.02rem; font-weight: 700; margin: 0.25rem 0 0.65rem; }
+    .wait-box { text-align: center; padding: 2.2rem 1rem; }
+    .pulse-dot {
+      width: 18px; height: 18px; border-radius: 50%; background: var(--cyan-bright);
+      margin: 0 auto 1rem; animation: pulse 1.4s infinite;
+    }
+    @keyframes pulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.6); opacity: 0.4; } }
+    .rank-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 0.8rem;
+      background: #0E2434; border: 1px solid rgba(255,255,255,0.1);
+      padding: 0.85rem 1rem; border-radius: 12px; margin-bottom: 0.6rem;
+    }
+    .rank-item.top1 { border-color: #F59E0B; background: rgba(245, 158, 11, 0.14); }
+    .rank-item.me { border-color: var(--cyan-bright); box-shadow: 0 0 0 2px rgba(34,211,238,0.25); }
+    .err-msg { color: #FCA5A5; font-size: 0.9rem; margin-top: 0.6rem; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <span class="badge">ADNSU • Qrup 685.23 • Gemini AI Qiymətləndirmə</span>
+      <h1>KeyfiyyətLab — Canlı Sual-Cavab</h1>
+      <p>Mövzu: Müştəri məmnuniyyəti və keyfiyyətin ölçülməsi metodları</p>
+    </div>
+
+    <!-- STEP 1: JOIN -->
+    <div id="step-join" class="card">
+      <h2 style="margin-bottom:0.4rem;">Yarışmaya xoş gəlmisiniz!</h2>
+      <p style="color:#CBD5E1; font-size:0.92rem; margin-bottom:1rem;">
+        5 açıq sualı cavablandırın. Yarışma bitdikdə <strong>Süni İntellekt (Gemini AI)</strong> bütün cavabları yoxlayıb qalibi elan edəcək!
+      </p>
+      <label style="display:block; font-weight:600; margin-bottom:0.4rem;">Adınız və Soyadınız</label>
+      <input id="full-name" type="text" maxlength="60" placeholder="Məs: Murad Rüstəmov" />
+      <button id="join-btn" class="btn btn-cyan" style="width:100%; margin-top:1rem;">Sual-Cavaba Başla →</button>
+      <div id="join-err" class="err-msg"></div>
+    </div>
+
+    <!-- STEP 2: 5 QUESTIONS -->
+    <div id="step-quiz" class="card hidden">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem; flex-wrap:wrap; gap:0.5rem;">
+        <h2 id="player-greeting">Suallar</h2>
+        <span class="badge">5 Açıq Sual</span>
+      </div>
+      <div id="questions-box"></div>
+      <button id="submit-btn" class="btn btn-green" style="width:100%; margin-top:0.5rem;">Cavabları Göndər ✓</button>
+      <div id="submit-err" class="err-msg"></div>
+    </div>
+
+    <!-- STEP 3: WAITING MODE -->
+    <div id="step-wait" class="card wait-box hidden">
+      <div class="pulse-dot"></div>
+      <h2>Gözləmə Rejimi</h2>
+      <p style="color:#CBD5E1; margin:0.6rem auto 1rem; max-width:460px;">
+        Cavablarınız uğurla göndərildi! Admin proyektor ekranında <strong>"Yarışmanı Bitir"</strong> düyməsini basanda Süni İntellekt nəticələri və qalibi burada göstərəcək.
+      </p>
+      <span class="badge" id="wait-count">Göndərənlər: 0 nəfər</span>
+    </div>
+
+    <!-- STEP 4: RESULTS -->
+    <div id="step-results" class="card hidden">
+      <div style="text-align:center; margin-bottom:1.25rem;">
+        <span class="badge" style="background:rgba(245,158,11,0.2); color:#FCD34D; border-color:#F59E0B;">🏆 YARIŞMA BİTDİ — AI NƏTİCƏLƏRİ</span>
+        <h2 id="winner-banner" style="margin-top:0.6rem; font-size:1.5rem;"></h2>
+      </div>
+      <div id="student-leaderboard"></div>
+    </div>
+  </div>
+
+  <script>
+    const QUESTIONS = """ + """{{ questions_json | safe }}""" + """;
+    let participantId = null;
+    let participantName = "";
+
+    const qBox = document.getElementById('questions-box');
+    QUESTIONS.forEach((q, idx) => {
+      const d = document.createElement('div');
+      d.className = 'q-card';
+      d.innerHTML = `<div class="q-num">Sual ${idx+1}/5 • ${q.title}</div>
+        <div class="q-title">${q.prompt}</div>
+        <textarea id="ans-${idx}" rows="3" placeholder="${q.placeholder}"></textarea>`;
+      qBox.appendChild(d);
+    });
+
+    function showStep(id) {
+      ['step-join','step-quiz','step-wait','step-results'].forEach(s => document.getElementById(s).classList.add('hidden'));
+      document.getElementById(id).classList.remove('hidden');
+    }
+
+    document.getElementById('join-btn').addEventListener('click', async () => {
+      const err = document.getElementById('join-err');
+      err.textContent = '';
+      const name = document.getElementById('full-name').value.trim();
+      const res = await fetch('/api/join', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({full_name: name})
+      });
+      const data = await res.json();
+      if (!res.ok) { err.textContent = data.error || 'Xəta'; return; }
+      participantId = data.participant_id;
+      participantName = data.full_name;
+      document.getElementById('player-greeting').textContent = 'Salam, ' + participantName + '!';
+      showStep('step-quiz');
+    });
+
+    document.getElementById('submit-btn').addEventListener('click', async () => {
+      const err = document.getElementById('submit-err');
+      err.textContent = '';
+      const answers = QUESTIONS.map((_, i) => document.getElementById('ans-' + i).value.trim());
+      const btn = document.getElementById('submit-btn');
+      btn.disabled = true;
+      const res = await fetch('/api/submit', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({participant_id: participantId, answers})
+      });
+      const data = await res.json();
+      btn.disabled = false;
+      if (!res.ok) { err.textContent = data.error || 'Xəta'; return; }
+      showStep('step-wait');
+    });
+
+    async function pollState() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) return;
+        const data = await res.json();
+        document.getElementById('wait-count').textContent = `Cavab göndərənlər: ${data.total_submitted} / ${data.total_joined}`;
+        if (data.status === 'finished' && participantId) {
+          const lb = data.leaderboard || [];
+          const winner = lb[0];
+          document.getElementById('winner-banner').textContent = winner
+            ? `Qalib: ${winner.full_name} (${winner.ai_score}/100 bal)! 🎉`
+            : 'Nəticələr';
+          const box = document.getElementById('student-leaderboard');
+          box.innerHTML = '';
+          lb.forEach((p, idx) => {
+            const div = document.createElement('div');
+            div.className = 'rank-item' + (idx === 0 ? ' top1' : '') + (p.id === participantId ? ' me' : '');
+            div.innerHTML = `<div><strong>#${idx+1} ${p.full_name}</strong><div style="font-size:0.82rem;color:#CBD5E1;">${p.ai_feedback}</div></div>
+              <div style="font-family:'Space Grotesk';font-size:1.25rem;font-weight:700;color:#22D3EE;">${p.ai_score} bal</div>`;
+            box.appendChild(div);
+          });
+          showStep('step-results');
+        }
+      } catch (_) {}
+    }
+    setInterval(pollState, 3000);
+  </script>
+</body>
+</html>"""
+
+ADMIN_HTML = """<!DOCTYPE html>
+<html lang="az">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin Panel (Proyektor) — KeyfiyyətLab AI</title>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700&family=Space+Grotesk:wght@700&display=swap" rel="stylesheet" />
+  <style>""" + COMMON_CSS + """
+    .top-grid { display: grid; grid-template-columns: 1fr 270px; gap: 1.25rem; align-items: center; margin-bottom: 1.25rem; }
+    @media (max-width: 780px) { .top-grid { grid-template-columns: 1fr; } }
+    .qr-card { background: #FFFFFF; color: #0F293A; border-radius: 16px; padding: 1rem; text-align: center; }
+    .qr-card img { width: 190px; height: 190px; display: block; margin: 0.4rem auto; }
+    .stats-row { display: flex; gap: 1rem; flex-wrap: wrap; margin: 1rem 0; }
+    .stat-pill { background: #0E2434; border: 1px solid var(--border); padding: 0.7rem 1.1rem; border-radius: 12px; }
+    .stat-pill strong { font-family: 'Space Grotesk'; font-size: 1.5rem; color: var(--cyan-bright); display: block; }
+    .lobby-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.75rem; margin-top: 1rem; }
+    .p-chip { background: #0E2434; border: 1px solid rgba(255,255,255,0.12); padding: 0.8rem 1rem; border-radius: 12px; display:flex; justify-content:space-between; align-items:center; }
+    .p-chip.done { border-color: var(--green); background: rgba(16,185,129,0.12); }
+    .winner-hero {
+      background: linear-gradient(135deg, rgba(245,158,11,0.22), rgba(34,211,238,0.16));
+      border: 2px solid #F59E0B; border-radius: 18px; padding: 1.5rem; text-align: center; margin-bottom: 1.25rem;
+    }
+    .winner-name { font-size: clamp(1.8rem, 4vw, 2.7rem); color: #FCD34D; margin: 0.35rem 0; }
+    .lb-row {
+      display: grid; grid-template-columns: 60px 1fr 120px; gap: 1rem; align-items: center;
+      background: #0E2434; border: 1px solid rgba(255,255,255,0.1); padding: 1rem 1.2rem; border-radius: 14px; margin-bottom: 0.65rem;
+    }
+    .lb-row.first { border-color: #F59E0B; background: rgba(245,158,11,0.12); }
+    .lb-rank { font-family: 'Space Grotesk'; font-size: 1.5rem; font-weight: 700; color: var(--cyan-bright); text-align: center; }
+    .lb-score { font-family: 'Space Grotesk'; font-size: 1.55rem; font-weight: 700; color: #10B981; text-align: right; }
+  </style>
+</head>
+<body>
+  <div class="wrap-wide">
+    <div class="card top-grid">
+      <div>
+        <span class="badge" id="admin-status-badge">● CANLI YARIŞMA AÇIQDIR</span>
+        <h1 style="font-size:clamp(1.6rem,3vw,2.3rem); margin-top:0.55rem;">KeyfiyyətLab AI — Admin &amp; Proyektor Paneli</h1>
+        <p style="color:#CBD5E1; margin-top:0.35rem;">
+          Tələbələr sağdakı QR kodu skan edib <strong>Ad və Soyad</strong> ilə daxil olur və 5 açıq sualı cavablandırır.
+        </p>
+        <div class="stats-row">
+          <div class="stat-pill"><strong id="cnt-joined">0</strong>Qoşulan iştirakçı</div>
+          <div class="stat-pill"><strong id="cnt-sub">0</strong>Cavab göndərən</div>
+          <div class="stat-pill"><strong id="ai-mode">Gemini AI</strong>Qiymətləndirmə</div>
+        </div>
+        <div style="display:flex; gap:0.75rem; flex-wrap:wrap; margin-top:0.5rem;">
+          <button id="finish-btn" class="btn btn-green">🏁 Yarışmanı Bitir və AI ilə Sırala</button>
+          <button id="reset-btn" class="btn btn-outline">↻ Yeni Yarışma (Sıfırla)</button>
+        </div>
+        <div id="admin-msg" style="margin-top:0.65rem; font-weight:600; color:#FCD34D;"></div>
+      </div>
+
+      <div class="qr-card">
+        <strong style="font-size:0.95rem;">Qoşulmaq üçün Skan Edin</strong>
+        <img id="qr-img" alt="QR Kod" />
+        <div id="site-url-text" style="font-size:0.76rem; font-weight:700; color:#0284C7; word-break:break-all;"></div>
+      </div>
+    </div>
+
+    <!-- LOBBY VIEW -->
+    <div id="lobby-panel" class="card">
+      <h2>Canlı İştirakçılar</h2>
+      <div id="lobby-grid" class="lobby-grid"></div>
+    </div>
+
+    <!-- RANKING VIEW -->
+    <div id="ranking-panel" class="hidden">
+      <div class="winner-hero">
+        <div style="font-size:2.4rem;">🏆</div>
+        <div class="badge" style="background:rgba(245,158,11,0.25);color:#FCD34D;border-color:#F59E0B;">TƏBRİK EDİRİK! YARIŞMANIN QALİBİ</div>
+        <h2 class="winner-name" id="win-name">—</h2>
+        <p id="win-desc" style="color:#E2E8F0; font-size:1.05rem;"></p>
+      </div>
+      <div class="card">
+        <h2 style="margin-bottom:1rem;">Top Sıralama (AI Qiymətləndirməsi)</h2>
+        <div id="admin-leaderboard"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const baseUrl = window.location.origin;
+    document.getElementById('site-url-text').textContent = baseUrl;
+    document.getElementById('qr-img').src = 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=' + encodeURIComponent(baseUrl);
+
+    async function refreshAdmin() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) return;
+        const data = await res.json();
+        document.getElementById('cnt-joined').textContent = data.total_joined;
+        document.getElementById('cnt-sub').textContent = data.total_submitted;
+
+        const badge = document.getElementById('admin-status-badge');
+        if (data.status === 'finished') {
+          badge.textContent = '✓ YARIŞMA BİTDİ — NƏTİCƏLƏR';
+          document.getElementById('lobby-panel').classList.add('hidden');
+          document.getElementById('ranking-panel').classList.remove('hidden');
+
+          const lb = data.leaderboard || [];
+          if (lb.length > 0) {
+            document.getElementById('win-name').textContent = `${lb[0].full_name} — ${lb[0].ai_score}/100 bal!`;
+            document.getElementById('win-desc').textContent = lb[0].ai_feedback || 'Ən yüksək nəticə göstərdi!';
+          }
+          const box = document.getElementById('admin-leaderboard');
+          box.innerHTML = '';
+          lb.forEach((p, idx) => {
+            const row = document.createElement('div');
+            row.className = 'lb-row' + (idx === 0 ? ' first' : '');
+            const qText = (p.q_scores || []).map((s, i) => `S${i+1}:${s}`).join(' | ');
+            row.innerHTML = `<div class="lb-rank">#${idx+1}</div>
+              <div>
+                <strong style="font-size:1.15rem;">${p.full_name}</strong>
+                <div style="color:#CBD5E1;font-size:0.88rem;margin-top:0.2rem;">${p.ai_feedback}</div>
+                <div style="color:#94A3B8;font-size:0.78rem;margin-top:0.2rem;">${qText}</div>
+              </div>
+              <div class="lb-score">${p.ai_score}/100</div>`;
+            box.appendChild(row);
+          });
+        } else {
+          badge.textContent = '● CANLI YARIŞMA AÇIQDIR';
+          document.getElementById('lobby-panel').classList.remove('hidden');
+          document.getElementById('ranking-panel').classList.add('hidden');
+          const grid = document.getElementById('lobby-grid');
+          grid.innerHTML = '';
+          (data.participants || []).forEach(p => {
+            const chip = document.createElement('div');
+            chip.className = 'p-chip' + (p.submitted ? ' done' : '');
+            chip.innerHTML = `<span>${p.full_name}</span><span>${p.submitted ? '✓ Göndərdi' : '⏳ Yazır...'}</span>`;
+            grid.appendChild(chip);
+          });
+        }
+      } catch (_) {}
+    }
+
+    document.getElementById('finish-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('finish-btn');
+      const msg = document.getElementById('admin-msg');
+      btn.disabled = true;
+      msg.textContent = '🤖 Gemini AI bütün cavabları oxuyub qiymətləndirir... Zəhmət olmasa gözləyin.';
+      const res = await fetch('/api/finish', { method: 'POST' });
+      const data = await res.json();
+      btn.disabled = false;
+      if (!res.ok) { msg.textContent = data.error || 'Xəta baş verdi'; return; }
+      msg.textContent = data.ai_used ? '✓ Gemini AI qiymətləndirməsi tamamlandı!' : '✓ Qiymətləndirmə tamamlandı!';
+      refreshAdmin();
+    });
+
+    document.getElementById('reset-btn').addEventListener('click', async () => {
+      if (!confirm('Bütün cavabları silib yeni yarışma başlatmaq istəyirsiniz?')) return;
+      await fetch('/api/reset', { method: 'POST' });
+      document.getElementById('admin-msg').textContent = 'Yeni yarışma başladıldı!';
+      refreshAdmin();
+    });
+
+    refreshAdmin();
+    setInterval(refreshAdmin, 2500);
+  </script>
+</body>
+</html>"""
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=False)
-
-
-HTML_PAGE = '<!DOCTYPE html>\n<html lang="az">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>KeyfiyyətLab — ADNSU 685.23 | Müştəri Məmnuniyyəti Platforması</title>\n  <link rel="preconnect" href="https://fonts.googleapis.com" />\n  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />\n  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />\n  <style>\n:root {\n  --navy: #0F293A;\n  --navy-2: #16384F;\n  --cyan: #0284C7;\n  --cyan-bright: #22D3EE;\n  --sky-bg: #F0F9FF;\n  --bg: #F8FAFC;\n  --white: #FFFFFF;\n  --text: #0F172A;\n  --muted: #475569;\n  --border: #E2E8F0;\n  --green: #059669;\n  --green-bg: #D1FAE5;\n  --amber: #D97706;\n  --amber-bg: #FEF3C7;\n  --red: #DC2626;\n  --red-bg: #FEE2E2;\n}\n\n* { box-sizing: border-box; margin: 0; padding: 0; }\n\nbody {\n  font-family: \'Plus Jakarta Sans\', -apple-system, BlinkMacSystemFont, sans-serif;\n  background: var(--bg);\n  color: var(--text);\n  line-height: 1.55;\n}\n\nh1, h2, h3 {\n  font-family: \'Space Grotesk\', sans-serif;\n  letter-spacing: -0.02em;\n}\n\n.hero {\n  background: linear-gradient(135deg, var(--navy) 0%, #16384F 60%, #0C4A6E 100%);\n  color: var(--white);\n  padding: 2rem 1.25rem 2.25rem;\n  border-bottom: 4px solid var(--cyan-bright);\n}\n\n.hero-inner {\n  max-width: 1140px;\n  margin: 0 auto;\n}\n\n.badge-row {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 0.5rem;\n  margin-bottom: 0.9rem;\n}\n\n.pill {\n  font-size: 0.78rem;\n  font-weight: 600;\n  padding: 0.3rem 0.75rem;\n  border-radius: 999px;\n}\n\n.pill-cyan { background: rgba(34, 211, 238, 0.18); color: var(--cyan-bright); border: 1px solid rgba(34, 211, 238, 0.4); }\n.pill-navy { background: rgba(255, 255, 255, 0.12); color: #E0F2FE; }\n.pill-emerald { background: rgba(16, 185, 129, 0.2); color: #6EE7B7; border: 1px solid rgba(16, 185, 129, 0.45); }\n\n.hero h1 { font-size: clamp(1.5rem, 3vw, 2.2rem); margin-bottom: 0.5rem; }\n.subtitle { color: #CBD5E1; font-size: 0.95rem; }\n.subtitle strong { color: var(--white); }\n\n.tabs-bar {\n  max-width: 1140px;\n  margin: -1.15rem auto 0;\n  padding: 0 1.25rem;\n  display: flex;\n  flex-wrap: wrap;\n  gap: 0.5rem;\n}\n\n.tab-btn {\n  background: var(--white);\n  color: var(--navy);\n  border: 1px solid var(--border);\n  padding: 0.7rem 1.15rem;\n  border-radius: 12px;\n  font-weight: 600;\n  font-size: 0.9rem;\n  cursor: pointer;\n  box-shadow: 0 4px 12px rgba(15, 41, 58, 0.06);\n  transition: all 0.2s ease;\n}\n\n.tab-btn:hover { border-color: var(--cyan); color: var(--cyan); }\n.tab-btn.active {\n  background: var(--cyan);\n  color: var(--white);\n  border-color: var(--cyan);\n}\n\n.container {\n  max-width: 1140px;\n  margin: 1.5rem auto 3rem;\n  padding: 0 1.25rem;\n}\n\n.tab-panel { display: none; }\n.tab-panel.active { display: block; animation: fadeIn 0.25s ease; }\n\n@keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }\n\n.grid-2 {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));\n  gap: 1.25rem;\n}\n\n.card {\n  background: var(--white);\n  border: 1px solid var(--border);\n  border-radius: 16px;\n  padding: 1.5rem;\n  box-shadow: 0 6px 20px rgba(15, 41, 58, 0.05);\n}\n\n.card-head { margin-bottom: 1.1rem; }\n.row-between { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; }\n.eyebrow {\n  display: inline-block;\n  font-size: 0.72rem;\n  font-weight: 700;\n  letter-spacing: 0.08em;\n  color: var(--cyan);\n  margin-bottom: 0.2rem;\n}\n.card h2 { font-size: 1.3rem; color: var(--navy); }\n.muted { color: var(--muted); font-size: 0.88rem; margin-top: 0.25rem; }\n\n.form-stack { display: flex; flex-direction: column; gap: 1rem; }\n.field label { display: block; font-size: 0.86rem; font-weight: 600; color: var(--navy); margin-bottom: 0.4rem; }\n.field input, .field textarea {\n  width: 100%;\n  padding: 0.65rem 0.85rem;\n  border: 1.5px solid var(--border);\n  border-radius: 10px;\n  font-family: inherit;\n  font-size: 0.92rem;\n}\n.field input:focus, .field textarea:focus { outline: none; border-color: var(--cyan); }\n\n.nps-grid {\n  display: grid;\n  grid-template-columns: repeat(11, 1fr);\n  gap: 0.3rem;\n}\n\n.nps-btn {\n  padding: 0.55rem 0;\n  border-radius: 8px;\n  border: 1.5px solid var(--border);\n  background: var(--bg);\n  font-weight: 700;\n  cursor: pointer;\n  transition: all 0.15s;\n}\n.nps-btn.detr:hover, .nps-btn.detr.selected { background: var(--red-bg); border-color: var(--red); color: var(--red); }\n.nps-btn.pass:hover, .nps-btn.pass.selected { background: var(--amber-bg); border-color: var(--amber); color: var(--amber); }\n.nps-btn.prom:hover, .nps-btn.prom.selected { background: var(--green-bg); border-color: var(--green); color: var(--green); }\n\n.scale-hints {\n  display: flex;\n  justify-content: space-between;\n  font-size: 0.74rem;\n  margin-top: 0.35rem;\n  flex-wrap: wrap;\n  gap: 0.4rem;\n}\n.hint-red { color: var(--red); }\n.hint-amber { color: var(--amber); }\n.hint-green { color: var(--green); }\n\n.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem; }\n@media (max-width: 560px) { .field-row { grid-template-columns: 1fr; } }\n\n.star-row, .ces-row { display: flex; gap: 0.35rem; }\n.rate-btn {\n  flex: 1;\n  padding: 0.5rem 0.2rem;\n  border-radius: 8px;\n  border: 1.5px solid var(--border);\n  background: var(--bg);\n  font-weight: 700;\n  cursor: pointer;\n}\n.rate-btn.selected { background: var(--sky-bg); border-color: var(--cyan); color: var(--cyan); }\n\n.btn-primary {\n  background: linear-gradient(135deg, var(--cyan), #0369A1);\n  color: var(--white);\n  border: none;\n  padding: 0.8rem 1.25rem;\n  border-radius: 10px;\n  font-weight: 700;\n  font-size: 0.95rem;\n  cursor: pointer;\n  transition: transform 0.15s, box-shadow 0.15s;\n}\n.btn-primary:hover { transform: translateY(-1px); box-shadow: 0 6px 16px rgba(2, 132, 199, 0.25); }\n\n.form-msg { font-size: 0.88rem; font-weight: 600; min-height: 1.2rem; }\n.form-msg.ok { color: var(--green); }\n.form-msg.err { color: var(--red); }\n\n.total-badge {\n  background: var(--sky-bg);\n  color: var(--cyan);\n  font-weight: 700;\n  padding: 0.35rem 0.8rem;\n  border-radius: 999px;\n  font-size: 0.85rem;\n}\n\n.kpi-row {\n  display: grid;\n  grid-template-columns: repeat(3, 1fr);\n  gap: 0.75rem;\n  margin-bottom: 1.1rem;\n}\n@media (max-width: 520px) { .kpi-row { grid-template-columns: 1fr; } }\n\n.kpi-box {\n  padding: 0.9rem;\n  border-radius: 12px;\n  display: flex;\n  flex-direction: column;\n}\n.kpi-navy { background: var(--navy); color: var(--white); }\n.kpi-cyan { background: var(--sky-bg); color: var(--navy); border: 1px solid #BAE6FD; }\n.kpi-emerald { background: #ECFDF5; color: #065F46; border: 1px solid #A7F3D0; }\n.kpi-label { font-size: 0.74rem; font-weight: 600; opacity: 0.85; }\n.kpi-value { font-family: \'Space Grotesk\', sans-serif; font-size: 1.75rem; font-weight: 700; margin-top: 0.15rem; }\n\n.breakdown { margin-bottom: 1.15rem; }\n.breakdown-labels { display: flex; justify-content: space-between; font-size: 0.8rem; margin-bottom: 0.35rem; flex-wrap: wrap; gap: 0.4rem; }\n.bar-track { height: 12px; background: #E2E8F0; border-radius: 999px; overflow: hidden; display: flex; }\n.bar-seg { height: 100%; transition: width 0.4s ease; }\n.bar-green { background: var(--green); }\n.bar-amber { background: var(--amber); }\n.bar-red { background: var(--red); }\n\n.feed-head { font-weight: 700; font-size: 0.88rem; color: var(--navy); margin-bottom: 0.55rem; }\n.feed-list { display: flex; flex-direction: column; gap: 0.55rem; max-height: 290px; overflow-y: auto; }\n.feed-item {\n  background: var(--bg);\n  border: 1px solid var(--border);\n  border-radius: 10px;\n  padding: 0.65rem 0.85rem;\n}\n.feed-top { display: flex; justify-content: space-between; font-size: 0.82rem; font-weight: 700; color: var(--navy); }\n.feed-comment { font-size: 0.85rem; color: var(--muted); margin-top: 0.2rem; }\n\n/* 5 Whys */\n.preset-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.2rem; }\n.preset-btn {\n  padding: 0.55rem 0.95rem;\n  border-radius: 10px;\n  border: 1.5px solid var(--border);\n  background: var(--bg);\n  font-weight: 600;\n  cursor: pointer;\n}\n.preset-btn.active { background: var(--navy); color: var(--white); border-color: var(--navy); }\n\n.why-chain { display: flex; flex-direction: column; gap: 0.7rem; }\n.why-step {\n  display: grid;\n  grid-template-columns: 110px 1fr;\n  gap: 0.85rem;\n  align-items: center;\n  background: var(--sky-bg);\n  border-left: 4px solid var(--cyan);\n  padding: 0.8rem 1rem;\n  border-radius: 10px;\n}\n.why-step.root { background: #ECFDF5; border-left-color: var(--green); }\n.why-badge { font-family: \'Space Grotesk\', sans-serif; font-weight: 700; color: var(--navy); font-size: 0.9rem; }\n.why-input {\n  width: 100%;\n  padding: 0.45rem 0.7rem;\n  border: 1px solid #CBD5E1;\n  border-radius: 8px;\n  font-family: inherit;\n}\n\n/* Calculator & Kano */\n.calc-sliders { display: flex; flex-direction: column; gap: 0.9rem; margin-bottom: 1.2rem; }\n.slider-group label { display: block; font-size: 0.88rem; font-weight: 600; margin-bottom: 0.25rem; }\n.slider-group input[type="range"] { width: 100%; accent-color: var(--cyan); }\n\n.calc-result {\n  background: var(--navy);\n  color: var(--white);\n  border-radius: 12px;\n  padding: 1.1rem;\n  display: flex;\n  align-items: center;\n  gap: 1rem;\n}\n.calc-score { font-family: \'Space Grotesk\', sans-serif; font-size: 2.2rem; font-weight: 700; color: var(--cyan-bright); }\n.calc-verdict { font-size: 0.92rem; }\n\n.kano-list { display: flex; flex-direction: column; gap: 0.65rem; }\n.kano-item { padding: 0.8rem 1rem; border-radius: 10px; border-left: 4px solid var(--cyan); background: var(--bg); font-size: 0.87rem; }\n.kano-must { border-left-color: var(--red); background: #FEF2F2; }\n.kano-perf { border-left-color: var(--cyan); background: var(--sky-bg); }\n.kano-attr { border-left-color: var(--green); background: #ECFDF5; }\n.kano-indiff { border-left-color: #64748B; }\n\n/* Video Player */\n.video-stage {\n  background: var(--navy);\n  border-radius: 14px;\n  overflow: hidden;\n  padding: 1rem;\n  color: var(--white);\n}\n#explainer-canvas {\n  width: 100%;\n  height: auto;\n  display: block;\n  border-radius: 10px;\n  background: #0B1F2E;\n}\n.video-caption {\n  margin-top: 0.75rem;\n  font-size: 0.95rem;\n  font-weight: 600;\n  color: #E0F2FE;\n  text-align: center;\n}\n.video-progress-track {\n  height: 6px;\n  background: rgba(255,255,255,0.15);\n  border-radius: 999px;\n  margin-top: 0.75rem;\n  overflow: hidden;\n}\n.video-progress-fill {\n  height: 100%;\n  width: 0%;\n  background: var(--cyan-bright);\n  transition: width 0.1s linear;\n}\n\n.footer {\n  text-align: center;\n  padding: 1.5rem 1rem 2.5rem;\n  color: var(--muted);\n  font-size: 0.84rem;\n}\n\n</style>\n</head>\n<body>\n  <header class="hero">\n    <div class="hero-inner">\n      <div class="badge-row">\n        <span class="pill pill-cyan">ADNSU • Qrup 685.23</span>\n        <span class="pill pill-navy">Fənn: Keyfiyyətin təminatı və nəzarət</span>\n        <span class="pill pill-emerald" id="live-status">● Canlı Sistem</span>\n      </div>\n      <h1>KeyfiyyətLab — Canlı Məmnuniyyət və Təhlil Platforması</h1>\n      <p class="subtitle">\n        Müştəri məmnuniyyəti və keyfiyyətin ölçülməsi metodlarını nəzəriyyədən praktikaya gətirən interaktiv alət.\n        <br /><strong>Müəllim:</strong> Kərimli Vəfa &nbsp;|&nbsp; <strong>Təqdimatçılar:</strong> Gülçin Mirzəyeva &amp; Murad Rüstəmov\n      </p>\n    </div>\n  </header>\n\n  <nav class="tabs-bar" aria-label="Bölmələr">\n    <button class="tab-btn active" data-tab="pulse">1. Canlı Sorğu (NPS / CSAT)</button>\n    <button class="tab-btn" data-tab="fivewhy">2. "5 Niyə" Təhlili</button>\n    <button class="tab-btn" data-tab="tools">3. NPS Kalkulyator &amp; Kano</button>\n    <button class="tab-btn" data-tab="video">4. Video İzah (Keyfiyyət Dövrü)</button>\n  </nav>\n\n  <main class="container">\n    <!-- TAB 1: LIVE PULSE -->\n    <section id="tab-pulse" class="tab-panel active">\n      <div class="grid-2">\n        <!-- Vote Form -->\n        <div class="card">\n          <div class="card-head">\n            <span class="eyebrow">AUDİTORİYA İŞTİRAKI</span>\n            <h2>Təqdimatı canlı qiymətləndirin</h2>\n            <p class="muted">Sizin verdiyiniz səs sağdakı NPS, CSAT və CES göstəricilərini dərhal yeniləyir.</p>\n          </div>\n\n          <form id="feedback-form" class="form-stack">\n            <div class="field">\n              <label for="voter-name">Adınız (istəyə bağlı)</label>\n              <input id="voter-name" type="text" maxlength="40" placeholder="Məs: Orxan (685.23)" />\n            </div>\n\n            <div class="field">\n              <label>1. NPS (0–10): Bu təqdimatı digər tələbələrə tövsiyə edərdiniz?</label>\n              <div class="nps-grid" id="nps-buttons">\n                <!-- 0..10 buttons generated by JS -->\n              </div>\n              <div class="scale-hints">\n                <span class="hint-red">0–6: Narazı (Detractor)</span>\n                <span class="hint-amber">7–8: Neytral (Passive)</span>\n                <span class="hint-green">9–10: Təbliğatçı (Promoter)</span>\n              </div>\n            </div>\n\n            <div class="field-row">\n              <div class="field">\n                <label>2. CSAT (1–5): Ümumi məmnuniyyət</label>\n                <div class="star-row" id="csat-buttons"></div>\n              </div>\n              <div class="field">\n                <label>3. CES (1–5): Mövzu nə qədər asan idi?</label>\n                <div class="ces-row" id="ces-buttons"></div>\n              </div>\n            </div>\n\n            <div class="field">\n              <label for="voter-comment">Qısa rəyiniz və ya sualınız</label>\n              <textarea id="voter-comment" rows="2" maxlength="240" placeholder="Ən çox hansı metod xoşunuza gəldi?"></textarea>\n            </div>\n\n            <button type="submit" class="btn-primary" id="submit-btn">Səsini Göndər</button>\n            <div id="form-msg" class="form-msg" aria-live="polite"></div>\n          </form>\n        </div>\n\n        <!-- Live Dashboard -->\n        <div class="card">\n          <div class="card-head row-between">\n            <div>\n              <span class="eyebrow">CANLI NƏTİCƏLƏR</span>\n              <h2>Auditoriya Paneli</h2>\n            </div>\n            <span class="total-badge" id="total-votes">0 səs</span>\n          </div>\n\n          <div class="kpi-row">\n            <div class="kpi-box kpi-navy">\n              <span class="kpi-label">NPS Balı (-100..+100)</span>\n              <span class="kpi-value" id="metric-nps">0</span>\n            </div>\n            <div class="kpi-box kpi-cyan">\n              <span class="kpi-label">CSAT Məmnuniyyət</span>\n              <span class="kpi-value" id="metric-csat">0%</span>\n            </div>\n            <div class="kpi-box kpi-emerald">\n              <span class="kpi-label">CES Asanlıq (5 üzərindən)</span>\n              <span class="kpi-value" id="metric-ces">0.0</span>\n            </div>\n          </div>\n\n          <div class="breakdown">\n            <div class="breakdown-labels">\n              <span class="hint-green">Təbliğatçı: <strong id="pct-prom">0%</strong></span>\n              <span class="hint-amber">Neytral: <strong id="pct-pass">0%</strong></span>\n              <span class="hint-red">Narazı: <strong id="pct-detr">0%</strong></span>\n            </div>\n            <div class="bar-track">\n              <div class="bar-seg bar-green" id="bar-prom" style="width:0%"></div>\n              <div class="bar-seg bar-amber" id="bar-pass" style="width:0%"></div>\n              <div class="bar-seg bar-red" id="bar-detr" style="width:0%"></div>\n            </div>\n          </div>\n\n          <div class="feed-head">Son Rəylər (Avtomatik yenilənir)</div>\n          <div id="feedback-feed" class="feed-list"></div>\n        </div>\n      </div>\n    </section>\n\n    <!-- TAB 2: 5 WHYS -->\n    <section id="tab-fivewhy" class="tab-panel">\n      <div class="card">\n        <div class="card-head">\n          <span class="eyebrow">KÖK SƏBƏB TƏHLİLİ</span>\n          <h2>"5 Niyə" İnteraktiv Simulyatoru</h2>\n          <p class="muted">Real həyat nümunəsini seçin və ya öz probleminizi yazıb əsas səbəbi tapın.</p>\n        </div>\n\n        <div class="preset-row">\n          <button class="preset-btn active" data-preset="wolt">🛵 Wolt sifarişi gecikir</button>\n          <button class="preset-btn" data-preset="adnsu">🎓 ADNSU portalı açılmır</button>\n          <button class="preset-btn" data-preset="cafe">☕ Kafedə kofe soyuqdur</button>\n          <button class="preset-btn" data-preset="custom">✏️ Öz problemini yaz</button>\n        </div>\n\n        <div id="why-builder" class="why-chain"></div>\n      </div>\n    </section>\n\n    <!-- TAB 3: NPS CALCULATOR & KANO -->\n    <section id="tab-tools" class="tab-panel">\n      <div class="grid-2">\n        <div class="card">\n          <div class="card-head">\n            <span class="eyebrow">STATİSTİK HESABLAMA</span>\n            <h2>NPS Kalkulyatoru</h2>\n            <p class="muted">Düstur: <code>NPS = %Təbliğatçı (9–10) − %Narazı (0–6)</code></p>\n          </div>\n          <div class="calc-sliders">\n            <div class="slider-group">\n              <label>Təbliğatçılar (9–10 bal): <strong id="calc-p-val">60</strong> nəfər</label>\n              <input type="range" id="calc-p" min="0" max="200" value="60" />\n            </div>\n            <div class="slider-group">\n              <label>Neytrallar (7–8 bal): <strong id="calc-n-val">25</strong> nəfər</label>\n              <input type="range" id="calc-n" min="0" max="200" value="25" />\n            </div>\n            <div class="slider-group">\n              <label>Narazılar (0–6 bal): <strong id="calc-d-val">15</strong> nəfər</label>\n              <input type="range" id="calc-d" min="0" max="200" value="15" />\n            </div>\n          </div>\n          <div class="calc-result" id="calc-output">\n            <span class="calc-score">+45</span>\n            <span class="calc-verdict">Əla nəticə! Müştəri loyallığı yüksəkdir.</span>\n          </div>\n        </div>\n\n        <div class="card">\n          <div class="card-head">\n            <span class="eyebrow">MƏHSUL VƏ XİDMƏT STRATEGİYASI</span>\n            <h2>Kano Modeli — Real Nümunələr</h2>\n            <p class="muted">Kateqoriyaya klikləyin və real həyatdakı təsirini görün.</p>\n          </div>\n          <div class="kano-list">\n            <div class="kano-item kano-must">\n              <strong>1. Əsas tələblər (Must-be)</strong>\n              <p>Olmadıqda narazılıq yaradır, olduqda təbii qəbul edilir. <br /><em>Nümunə:</em> Oteldə təmiz otaq, bank tətbiqində təhlükəsizlik.</p>\n            </div>\n            <div class="kano-item kano-perf">\n              <strong>2. Performans tələbləri (One-dimensional)</strong>\n              <p>Nə qədər yaxşı olsa, məmnuniyyət bir o qədər artır. <br /><em>Nümunə:</em> İnternetin sürəti, kuryerin çatdırılma vaxtı.</p>\n            </div>\n            <div class="kano-item kano-attr">\n              <strong>3. Cəlbedici xüsusiyyətlər (Attractive / Wow!)</strong>\n              <p>Müştəri gözləmir, amma gördükdə çox sevinir! <br /><em>Nümunə:</em> Kafe sifarişinin yanında pulsuz şokolad, təyyarədə pulsuz Wi-Fi.</p>\n            </div>\n            <div class="kano-item kano-indiff">\n              <strong>4. Fərqsiz &amp; 5. Əks təsirli</strong>\n              <p>Fərqsiz: heç kimə lazım olmayan funksiya. Əks təsirli: çoxlu bildirişlər (bəzilərini əsəbiləşdirir).</p>\n            </div>\n          </div>\n        </div>\n      </div>\n    </section>\n\n    <!-- TAB 4: ANIMATED VIDEO EXPLAINER -->\n    <section id="tab-video" class="tab-panel">\n      <div class="card">\n        <div class="card-head row-between">\n          <div>\n            <span class="eyebrow">VİZUAL XÜLASƏ VİDEOSU</span>\n            <h2>Keyfiyyətin İdarə Olunması Dövrü (4 Addım)</h2>\n            <p class="muted">Ölçmə → Təhlil → Təkmilləşdirmə → Etibar dövrünü animasiyalı videoda izləyin.</p>\n          </div>\n          <div class="video-controls">\n            <button id="video-play-btn" class="btn-primary">▶ Videonu Başlat</button>\n          </div>\n        </div>\n        <div class="video-stage">\n          <canvas id="explainer-canvas" width="960" height="440"></canvas>\n          <div class="video-caption" id="video-caption">Səhnə 1/4: Başlamaq üçün "Videonu Başlat" düyməsinə klikləyin.</div>\n          <div class="video-progress-track">\n            <div class="video-progress-fill" id="video-progress"></div>\n          </div>\n        </div>\n      </div>\n    </section>\n  </main>\n\n  <footer class="footer">\n    <p>ADNSU • Qrup 685.23 • Keyfiyyətin Təminatı və Nəzarət • Hazırladı: Murad Rüstəmov &amp; Gülçin Mirzəyeva</p>\n  </footer>\n\n  <script>\n// Tabs\ndocument.querySelectorAll(\'.tab-btn\').forEach(btn => {\n  btn.addEventListener(\'click\', () => {\n    document.querySelectorAll(\'.tab-btn\').forEach(b => b.classList.remove(\'active\'));\n    document.querySelectorAll(\'.tab-panel\').forEach(p => p.classList.remove(\'active\'));\n    btn.classList.add(\'active\');\n    document.getElementById(\'tab-\' + btn.dataset.tab).classList.add(\'active\');\n  });\n});\n\n// Rating state\nlet selectedNps = 10;\nlet selectedCsat = 5;\nlet selectedCes = 5;\n\nconst npsContainer = document.getElementById(\'nps-buttons\');\nfor (let i = 0; i <= 10; i++) {\n  const b = document.createElement(\'button\');\n  b.type = \'button\';\n  b.textContent = i;\n  b.className = \'nps-btn \' + (i <= 6 ? \'detr\' : i <= 8 ? \'pass\' : \'prom\') + (i === selectedNps ? \' selected\' : \'\');\n  b.addEventListener(\'click\', () => {\n    selectedNps = i;\n    npsContainer.querySelectorAll(\'.nps-btn\').forEach(x => x.classList.remove(\'selected\'));\n    b.classList.add(\'selected\');\n  });\n  npsContainer.appendChild(b);\n}\n\nfunction buildScale(containerId, initial, onSelect, labelFn) {\n  const el = document.getElementById(containerId);\n  for (let i = 1; i <= 5; i++) {\n    const b = document.createElement(\'button\');\n    b.type = \'button\';\n    b.textContent = labelFn(i);\n    b.className = \'rate-btn\' + (i === initial ? \' selected\' : \'\');\n    b.addEventListener(\'click\', () => {\n      onSelect(i);\n      el.querySelectorAll(\'.rate-btn\').forEach(x => x.classList.remove(\'selected\'));\n      b.classList.add(\'selected\');\n    });\n    el.appendChild(b);\n  }\n}\n\nbuildScale(\'csat-buttons\', selectedCsat, v => (selectedCsat = v), i => i + \'★\');\nbuildScale(\'ces-buttons\', selectedCes, v => (selectedCes = v), i => String(i));\n\nfunction renderDashboard(data) {\n  const m = data.metrics;\n  document.getElementById(\'total-votes\').textContent = m.total + \' səs\';\n  document.getElementById(\'metric-nps\').textContent = (m.nps > 0 ? \'+\' : \'\') + m.nps;\n  document.getElementById(\'metric-csat\').textContent = m.csat_pct + \'%\';\n  document.getElementById(\'metric-ces\').textContent = m.ces_avg.toFixed(1);\n\n  document.getElementById(\'pct-prom\').textContent = m.promoters_pct + \'%\';\n  document.getElementById(\'pct-pass\').textContent = m.passives_pct + \'%\';\n  document.getElementById(\'pct-detr\').textContent = m.detractors_pct + \'%\';\n\n  document.getElementById(\'bar-prom\').style.width = m.promoters_pct + \'%\';\n  document.getElementById(\'bar-pass\').style.width = m.passives_pct + \'%\';\n  document.getElementById(\'bar-detr\').style.width = m.detractors_pct + \'%\';\n\n  const feed = document.getElementById(\'feedback-feed\');\n  feed.innerHTML = \'\';\n  data.items.forEach(item => {\n    const div = document.createElement(\'div\');\n    div.className = \'feed-item\';\n    const top = document.createElement(\'div\');\n    top.className = \'feed-top\';\n    const nameSpan = document.createElement(\'span\');\n    nameSpan.textContent = item.name;\n    const scoreSpan = document.createElement(\'span\');\n    scoreSpan.textContent = `NPS: ${item.nps} | CSAT: ${item.csat}★ | CES: ${item.ces}/5`;\n    top.appendChild(nameSpan);\n    top.appendChild(scoreSpan);\n    div.appendChild(top);\n    if (item.comment) {\n      const c = document.createElement(\'div\');\n      c.className = \'feed-comment\';\n      c.textContent = item.comment;\n      div.appendChild(c);\n    }\n    feed.appendChild(div);\n  });\n}\n\nasync function fetchFeedback() {\n  try {\n    const res = await fetch(\'/api/feedback\');\n    if (res.ok) renderDashboard(await res.json());\n  } catch (_) {}\n}\n\ndocument.getElementById(\'feedback-form\').addEventListener(\'submit\', async e => {\n  e.preventDefault();\n  const msg = document.getElementById(\'form-msg\');\n  msg.className = \'form-msg\';\n  msg.textContent = \'Göndərilir...\';\n  const payload = {\n    name: document.getElementById(\'voter-name\').value.trim(),\n    nps: selectedNps,\n    csat: selectedCsat,\n    ces: selectedCes,\n    comment: document.getElementById(\'voter-comment\').value.trim(),\n  };\n  try {\n    const res = await fetch(\'/api/feedback\', {\n      method: \'POST\',\n      headers: { \'Content-Type\': \'application/json\' },\n      body: JSON.stringify(payload),\n    });\n    const data = await res.json();\n    if (res.ok) {\n      renderDashboard(data);\n      document.getElementById(\'voter-comment\').value = \'\';\n      msg.className = \'form-msg ok\';\n      msg.textContent = \'Təşəkkür edirik! Səsiniz canlı panelə əlavə olundu.\';\n    } else {\n      msg.className = \'form-msg err\';\n      msg.textContent = data.error || \'Xəta baş verdi.\';\n    }\n  } catch (_) {\n    msg.className = \'form-msg err\';\n    msg.textContent = \'Serverlə əlaqə xətası.\';\n  }\n});\n\nfetchFeedback();\nsetInterval(fetchFeedback, 5000);\n\n// 5 Whys Presets\nconst presets = {\n  wolt: [\n    [\'Problem\', \'Müştəri Wolt sifarişini 40 dəqiqə gec alır.\'],\n    [\'1. Niyə?\', \'Kuryer restoranın qarşısında 20 dəqiqə gözləməli olur.\'],\n    [\'2. Niyə?\', \'Yemək kuryer çatanda hələ hazır olmur.\'],\n    [\'3. Niyə?\', \'Mətbəx pik saatlarda sifarişləri növbə ilə çatdıra bilmir.\'],\n    [\'4. Niyə?\', \'Tətbiqdə hazırlama müddəti avtomatik 10 dəqiqə sabit qoyulub.\'],\n    [\'5. Kök Səbəb\', \'Pik saatlar üçün dinamik hazırlama vaxtı ayarlanmayıb → Həll: Pik saatlarda +15 dəq avtomatik əlavə etmək!\'],\n  ],\n  adnsu: [\n    [\'Problem\', \'İmtahan günü tələbələr elektron portala daxil ola bilmir.\'],\n    [\'1. Niyə?\', \'Server çox yükləndiyi üçün cavab vermir.\'],\n    [\'2. Niyə?\', \'Eyni anda minlərlə tələbə nəticəyə baxmaq üçün daxil olur.\'],\n    [\'3. Niyə?\', \'Bütün sorğular birbaşa əsas verilənlər bazasına gedir.\'],\n    [\'4. Niyə?\', \'Keşləmə (caching) və yük balanslaşdırma qurulmayıb.\'],\n    [\'5. Kök Səbəb\', \'Sistem pik yükə uyğun miqyaslanmayıb → Həll: CDN + keşləmə + növbə sistemi tətbiq etmək!\'],\n  ],\n  cafe: [\n    [\'Problem\', \'Müştərilər kofenin soyuq verilməsindən şikayət edir.\'],\n    [\'1. Niyə?\', \'Kofe hazırlandıqdan 8 dəqiqə sonra masaya çatır.\'],\n    [\'2. Niyə?\', \'Barista kofeni hazırlayır, amma ofisiant gec görür.\'],\n    [\'3. Niyə?\', \'Bar ilə masa xidməti arasında bildiriş sistemi yoxdur.\'],\n    [\'4. Niyə?\', \'Sifariş çekləri əl ilə kağızda ötürülür.\'],\n    [\'5. Kök Səbəb\', \'POS ekranı və səsli xəbərdarlıq yoxdur → Həll: Rəqəmsal növbə ekranı quraşdırmaq!\'],\n  ],\n};\n\nfunction renderFiveWhys(key) {\n  const box = document.getElementById(\'why-builder\');\n  box.innerHTML = \'\';\n  const rows = presets[key] || [\n    [\'Problem\', \'\'],\n    [\'1. Niyə?\', \'\'],\n    [\'2. Niyə?\', \'\'],\n    [\'3. Niyə?\', \'\'],\n    [\'4. Niyə?\', \'\'],\n    [\'5. Kök Səbəb\', \'\'],\n  ];\n  rows.forEach(([label, text], idx) => {\n    const step = document.createElement(\'div\');\n    step.className = \'why-step\' + (idx === rows.length - 1 ? \' root\' : \'\');\n    const badge = document.createElement(\'span\');\n    badge.className = \'why-badge\';\n    badge.textContent = label;\n    step.appendChild(badge);\n    if (key === \'custom\') {\n      const inp = document.createElement(\'input\');\n      inp.className = \'why-input\';\n      inp.placeholder = label + \' üçün cavabı yazın...\';\n      step.appendChild(inp);\n    } else {\n      const p = document.createElement(\'span\');\n      p.textContent = text;\n      step.appendChild(p);\n    }\n    box.appendChild(step);\n  });\n}\n\ndocument.querySelectorAll(\'.preset-btn\').forEach(btn => {\n  btn.addEventListener(\'click\', () => {\n    document.querySelectorAll(\'.preset-btn\').forEach(b => b.classList.remove(\'active\'));\n    btn.classList.add(\'active\');\n    renderFiveWhys(btn.dataset.preset);\n  });\n});\nrenderFiveWhys(\'wolt\');\n\n// NPS Calculator\nfunction updateCalc() {\n  const p = Number(document.getElementById(\'calc-p\').value);\n  const n = Number(document.getElementById(\'calc-n\').value);\n  const d = Number(document.getElementById(\'calc-d\').value);\n  document.getElementById(\'calc-p-val\').textContent = p;\n  document.getElementById(\'calc-n-val\').textContent = n;\n  document.getElementById(\'calc-d-val\').textContent = d;\n  const total = p + n + d;\n  const nps = total === 0 ? 0 : Math.round(((p - d) / total) * 100);\n  const out = document.getElementById(\'calc-output\');\n  let verdict = \'Orta səviyyə — təkmilləşdirmə tələb olunur.\';\n  if (nps >= 50) verdict = \'Mükəmməl nəticə! Dünya səviyyəli müştəri loyallığı.\';\n  else if (nps >= 20) verdict = \'Yaxşı nəticə! Müştərilərin çoxu razıdır.\';\n  else if (nps < 0) verdict = \'Diqqət! Narazı müştərilər çoxluq təşkil edir.\';\n  out.innerHTML = `<span class="calc-score">${nps > 0 ? \'+\' : \'\'}${nps}</span><span class="calc-verdict">${verdict} (Cəmi ${total} respondent)</span>`;\n}\n[\'calc-p\', \'calc-n\', \'calc-d\'].forEach(id => document.getElementById(id).addEventListener(\'input\', updateCalc));\nupdateCalc();\n\n// Animated Video Explainer\nconst canvas = document.getElementById(\'explainer-canvas\');\nconst ctx = canvas.getContext(\'2d\');\nconst captionEl = document.getElementById(\'video-caption\');\nconst progressEl = document.getElementById(\'video-progress\');\nconst playBtn = document.getElementById(\'video-play-btn\');\n\nconst scenes = [\n  { title: \'1. ÖLÇMƏ (NPS, CSAT, CES)\', desc: \'Müştəri və ya tələbənin real təcrübəsini rəqəmlərlə ölçürük.\', color: \'#22D3EE\', icon: \'📊\' },\n  { title: \'2. KÖK SƏBƏB ("5 NİYƏ")\', desc: \'Səthi şikayəti yox, problemin əsas səbəbini tapırıq.\', color: \'#F59E0B\', icon: \'🔍\' },\n  { title: \'3. KANO İLƏ İNKİŞAF\', desc: \'Əsas tələbləri düzəldib, gözlənilməz "Wow!" dəyəri yaradırıq.\', color: \'#10B981\', icon: \'🚀\' },\n  { title: \'4. DAVAMLI ETİBAR (ADNSU)\', desc: \'Nəticə: Məmnun tələbə, güclü universitet və yüksək keyfiyyət!\', color: \'#38BDF8\', icon: \'🎓\' },\n];\n\nlet animRunning = false;\nlet startTime = 0;\nconst DURATION = 16000;\n\nfunction drawScene(elapsed) {\n  const t = Math.min(1, elapsed / DURATION);\n  const idx = Math.min(3, Math.floor(t * 4));\n  const s = scenes[idx];\n  const localT = (t * 4) - idx;\n\n  ctx.clearRect(0, 0, canvas.width, canvas.height);\n  ctx.fillStyle = \'#0B1F2E\';\n  ctx.fillRect(0, 0, canvas.width, canvas.height);\n\n  // Progress steps at top\n  scenes.forEach((sc, i) => {\n    const x = 90 + i * 220;\n    ctx.beginPath();\n    ctx.arc(x, 65, 22, 0, Math.PI * 2);\n    ctx.fillStyle = i <= idx ? sc.color : \'#1E3F54\';\n    ctx.fill();\n    ctx.fillStyle = i <= idx ? \'#0F293A\' : \'#94A3B8\';\n    ctx.font = \'bold 16px Space Grotesk, sans-serif\';\n    ctx.textAlign = \'center\';\n    ctx.fillText(String(i + 1), x, 71);\n    if (i < 3) {\n      ctx.strokeStyle = i < idx ? sc.color : \'#1E3F54\';\n      ctx.lineWidth = 4;\n      ctx.beginPath();\n      ctx.moveTo(x + 26, 65);\n      ctx.lineTo(x + 194, 65);\n      ctx.stroke();\n    }\n  });\n\n  // Main animated card\n  const scale = 0.92 + 0.08 * Math.min(1, localT * 3);\n  ctx.save();\n  ctx.translate(480, 255);\n  ctx.scale(scale, scale);\n\n  ctx.fillStyle = \'#16384F\';\n  ctx.strokeStyle = s.color;\n  ctx.lineWidth = 3;\n  ctx.beginPath();\n  ctx.roundRect(-340, -110, 680, 220, 20);\n  ctx.fill();\n  ctx.stroke();\n\n  ctx.font = \'48px sans-serif\';\n  ctx.fillText(s.icon, 0, -40);\n\n  ctx.fillStyle = s.color;\n  ctx.font = \'bold 28px Space Grotesk, sans-serif\';\n  ctx.fillText(s.title, 0, 15);\n\n  ctx.fillStyle = \'#E2E8F0\';\n  ctx.font = \'20px Plus Jakarta Sans, sans-serif\';\n  ctx.fillText(s.desc, 0, 60);\n  ctx.restore();\n\n  captionEl.textContent = `Səhnə ${idx + 1}/4: ${s.title} — ${s.desc}`;\n  progressEl.style.width = (t * 100).toFixed(1) + \'%\';\n}\n\nfunction tick(now) {\n  if (!animRunning) return;\n  const elapsed = now - startTime;\n  drawScene(elapsed);\n  if (elapsed < DURATION) {\n    requestAnimationFrame(tick);\n  } else {\n    animRunning = false;\n    playBtn.textContent = \'↻ Yenidən İzlə\';\n  }\n}\n\ndrawScene(0);\nplayBtn.addEventListener(\'click\', () => {\n  animRunning = true;\n  startTime = performance.now();\n  playBtn.textContent = \'⏸ Oynadılır...\';\n  requestAnimationFrame(tick);\n});\n\n</script>\n</body>\n</html>\n'
